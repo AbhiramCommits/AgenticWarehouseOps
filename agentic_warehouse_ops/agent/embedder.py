@@ -91,3 +91,8 @@ class FakeEmbedder:
             if norm > 0:
                 vectors[row] /= norm
         return vectors
+
+
+def get_embedder_for(kind: str) -> Embedder:
+    """Return the embedder called ``fake`` or ``sentence-transformer``."""
+    return FakeEmbedder() if kind == "fake" else SentenceTransformerEmbedder()

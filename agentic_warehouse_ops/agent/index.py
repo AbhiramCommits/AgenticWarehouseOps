@@ -150,7 +150,8 @@ class DuckDBVectorStore(VectorStore):
         query_vector = self._embedder.embed([query])[0]
         matrix = np.vstack([np.asarray(values, dtype=float) for values in frame["embedding"]])
         norms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(query_vector)
-        scores = (matrix @ query_vector) / (norms + 1e-9)
+        # Rounded, because the last digits differ between CPUs and would break ties.
+        scores = np.round((matrix @ query_vector) / (norms + 1e-9), 9)
         top = np.argsort(-scores, kind="stable")[:k]
         results: list[dict[str, Any]] = []
         for index in top:

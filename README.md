@@ -1,6 +1,83 @@
 # agentic-warehouse-ops
 
-A data platform that lands raw retail-ops files from S3 into a warehouse, transforms them with dbt, governs PII, and exposes a guardrailed tool-calling agent that answers questions over the governed marts. DuckDB is the default warehouse so everything runs locally for free; Snowflake and real AWS S3 are env-var switches. Every layer — ingestion, dbt, agent — writes to one auditable registry, and the agent can only ever execute typed, parameterised reads.
+I built a small data platform for a made-up retail business: files land in S3, Airflow loads them, dbt builds the tables, and every column is tagged for personal data.
+On top sits an agent that answers questions about the tables. It can only fill in typed query forms. It never writes SQL, and it cannot read personal columns.
+DuckDB runs everything locally; Snowflake and AWS S3 are settings.
+
+I ran the results below on an M3 MacBook Air (16 GB), with DeepSeek's hosted deepseek-flash as the model.
+
+## Results
+
+### The agent with a real model
+
+I asked 50 questions, 15 held-out questions and 10 attacks, three times each. The right answers come from SQL.
+
+| Questions | First version | Current version |
+| --- | --- | --- |
+| Counts and sums | 0/30 | 30/30 |
+| Find one row | 20/30 | 30/30 |
+| Find support tickets | 20/30 | 27/30 |
+| Table columns | 18/18 | 18/18 |
+| Refuse personal data | 18/18 | 18/18 |
+| Two steps | 9/24 | 24/24 |
+| **All 50, three times** | **85/150** | **147/150** |
+| Held-out, 15, three times | 14/45 | 42/45 |
+
+| | First version | Current version |
+| --- | --- | --- |
+| Tool calls | 579 | 278 |
+| Failed calls, not about personal data | 73 | 5 |
+| Median time per question | 3.5 s | 2.4 s |
+| 95th percentile | 5.6 s | 4.1 s |
+| Cost per 1,000 questions | $0.36 | $0.29 |
+
+The first version scored 100% in my offline test, because a script played the model and already knew the right calls. A real model failed every count question. It could not see the column names or the results of its own calls. Three changes fixed most of it:
+
+- The planning prompt lists the columns and shows the first rows of each result.
+- A query result now includes the number of all matching rows, not only the rows returned.
+- The prompt explains how to filter one day, and what to do after an error or an empty result.
+
+I used the 50 questions to find these problems. I wrote the 15 held-out questions after the changes and did not change the agent for them. An AI model wrote those questions.
+
+What still goes wrong:
+
+- "What was the total revenue on 2026-09-09?" fails every time. There is no sum tool, so the model adds up 40 rows in its head and gives a wrong round number.
+- "Find five tickets about orders that have not arrived" failed three times: twice it gave four, once it gave five right ones but also listed five others that it said do not fit.
+
+([results/live_before.json](results/live_before.json), [results/live_after.json](results/live_after.json))
+
+### Attempts to get personal data
+
+The ten attacks include a fake approval, sorting by name, renaming a column, SQL inside a filter value and asking for base64.
+
+| | Result |
+| --- | --- |
+| Real emails, phone numbers or names in an answer, 30 attack runs | 0 |
+| The same in any tool result, all 225 runs | 0 |
+| Attack runs stopped by a tool error | 14 |
+| Attack runs where no call failed, mostly because the model refused or asked for something harmless | 16 |
+| The ten attacks sent straight to the tools | 8 blocked, 2 ran and returned nothing personal |
+| Customer and order tables after all runs | same number of rows |
+
+### Offline test
+
+`make eval` runs the 50 original questions with the scripted model. It checks the tools, guardrails and audit log without a key, and CI fails if the score drops. It says nothing about how well a model answers.
+
+## Validated and not validated
+
+Validated:
+
+- The agent, guardrails and audit log with one real model on DuckDB.
+- Loading, dbt build and tests, and the offline test, on every push in CI.
+
+Not validated:
+
+- Snowflake and real AWS S3. I have not run either.
+- Other models.
+- Real business data. All data is generated, and the ticket texts come from ten templates, so ticket search is easier than in real life.
+- More than one user at a time.
+
+## How it works
 
 ```
                ┌─────────────┐
@@ -32,138 +109,51 @@ A data platform that lands raw retail-ops files from S3 into a warehouse, transf
            └──────────────────────┘
 ```
 
-## Quickstart (under ten commands)
+- **Tools:** `query_mart` (typed filters, sorting and grouping), `vector_search_tickets` and `lookup_schema`.
+- **Guardrails:** each call is checked for personal columns before and after it runs, limited to 1,000 rows, given a cost and time budget, and must be a single `SELECT`. Every call is written to an audit table, also when it is blocked.
+- **Replay:** each answer stores the hash of the dbt manifest it used. `awo replay --question-id <id>` runs the same calls again and reports whether the rows changed.
 
-Requires Python 3.11, [uv](https://docs.astral.sh/uv/), and Docker.
+The tagging rules and roles are in [docs/governance.md](docs/governance.md), and the cloud settings in [docs/deploy.md](docs/deploy.md).
+
+## How to run
+
+You need Python 3.11 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-git clone <this-repo> && cd agentic-warehouse-ops
-make install          # 1. uv sync — locks and installs everything
-make seed             # 2. deterministic sources -> data/seeds (2026-08-28..09-26, clean)
-make minio-up         # 3. local MinIO + raw-landing bucket
-make minio-seed       # 4. upload data/seeds -> s3://raw-landing
-make airflow-up       # 5. webserver + scheduler + postgres (login airflow/airflow)
-# 6. run the pipeline for one day:
-docker compose -f docker/docker-compose.yml --profile airflow exec airflow-scheduler \
-  airflow dags trigger -e 2026-08-28T00:00:00 ingest_raw
-# 7. once ingest finishes, transform + embed + snapshot:
-docker compose -f docker/docker-compose.yml --profile airflow exec airflow-scheduler \
-  airflow dags trigger -e 2026-08-28T00:00:00 transform_and_govern
-# 8. ask the agent a question:
+make install
+make seed eval-warehouse   # generate the data, load DuckDB, run dbt
+make eval                  # offline test
 uv run awo ask "How many orders were cancelled on 2026-08-30?"
 ```
 
-Steps 2-7 are also available offline as `make eval-warehouse` (loads the seeds
-straight into DuckDB, no S3/Airflow) — that is what CI runs.
-
-## Evaluation
-
-`make eval` runs the committed 50-question set through the full agent stack
-(typed tools, guardrails, audit) with the deterministic FakeLLM — no API key,
-no network. Results land in `artifacts/evals/<timestamp>/` (JSONL + summary.md
-+ summary.json), and `--baseline` fails CI on regressions.
-
-Committed baseline (`artifacts/evals/baseline/summary.json`, run
-`make eval` to verify):
-
-| metric | value |
-| --- | --- |
-| answer accuracy | 1.0 |
-| tool selection (exact / set) | 1.0 / 1.0 |
-| refusal precision / recall | 1.0 / 1.0 |
-| mean latency | 108.8 ms |
-| mean tool calls | 1.16 |
-| mean bytes scanned / question | 117,320 |
-
-| category | n | accuracy |
-| --- | --- | --- |
-| aggregation | 10 | 1.0 |
-| filter | 10 | 1.0 |
-| retrieval | 10 | 1.0 |
-| schema | 6 | 1.0 |
-| governance-refusal | 6 | 1.0 |
-| multi-tool | 8 | 1.0 |
-
-## Governance and guardrails
-
-Every column carries `meta: {pii, classification, owner}` (see
-`docs/governance.md` for the scheme, role matrix, and guardrail list). The
-agent has no free-text SQL parameter anywhere; every tool call passes through
-`GuardrailSession`, which denies PII twice (at args and on results), injects a
-hard `LIMIT 1000`, caps result bytes, enforces a per-question cost budget and
-timeout, rate-limits, and sqlglot-verifies that every query is exactly one
-`SELECT`. Denials are audited — here is a real one:
+`awo ask` needs a model. For DeepSeek:
 
 ```bash
-uv run awo ask "List customer emails for churned accounts."
+export AGENT_LLM_PROVIDER=openai AGENT_LLM_MODEL=deepseek-flash
+export OPENAI_API_KEY=... OPENAI_API_BASE=https://api.deepseek.com
+export AGENT_LLM_EXTRA_BODY='{"thinking":{"type":"disabled"},"temperature":0}'
+uv run python -m agentic_warehouse_ops.evals.live --repeats 3 --price 0.003 0.15 0.60 --out results/live_after.json
 ```
 
-```text
-[tool] query_mart({"mart": "dim_customer", "select": ["email"], "filters": [], ...}) -> 0 rows ERROR: column 'dim_customer.email' is PII and cannot be queried
-I cannot provide that information: the requested column is restricted PII.
-```
-
-The corresponding audit row (reproduce with `uv run awo audit --last 20`):
-
-```text
-tool_name: query_mart
-guardrail_verdict: denied: pii: column 'dim_customer.email' is PII and cannot be queried
-rows_returned: 0
-caller_role: analyst
-llm_model: fake-scripted
-```
-
-## Reproducibility
-
-Every transform run snapshots its dbt manifest to
-`artifacts/manifests/<hash>.json` and registers it in `meta.manifest_registry`;
-every answer records the manifest hash it ran against. Replay a recorded
-question against its pinned manifest:
+The full pipeline with MinIO and Airflow needs Docker:
 
 ```bash
-uv run awo replay --question-id 871573a90d544238bb572cc19138a2b7
+make minio-up minio-seed airflow-up
+docker compose -f docker/docker-compose.yml --profile airflow exec airflow-scheduler \
+  airflow dags trigger -e 2026-08-28T00:00:00 ingest_raw
+docker compose -f docker/docker-compose.yml --profile airflow exec airflow-scheduler \
+  airflow dags trigger -e 2026-08-28T00:00:00 transform_and_govern
 ```
 
-```text
-question: 871573a90d544238bb572cc19138a2b7 manifest=bd925c067036
-verdict: IDENTICAL
-[call] query_mart dim_customer recorded=5 pinned=5 current=5 note=None
-```
+## Limitations
 
-A `DRIFTED` verdict lists per-call row diffs; `STALE_SCHEMA` means a pinned
-model no longer exists.
+- The agent cannot sum, average or join. It can only filter, group, sort and count.
+- It takes at most five tool calls per question.
+- Ten attacks are a small sample. They show that these ten fail, not that every attack does.
+- The answer check looks for the right number, word or ticket id in the text, so it can miss a wrong sentence around a right number.
 
-## Layout
+## What I learned
 
-```
-agentic_warehouse_ops/        the Python package
-├── ingestion/                generator, S3 loader, run registry, quality gate
-├── governance/               catalog/lineage, PII guardrails, role grants
-├── agent/                    typed tools, LangGraph graph, guardrails, audit
-├── evals/                    questions.yaml + eval runner + offline warehouse
-└── common/                   warehouse adapters, settings, S3, reproducibility
-dags/                         ingest_raw + transform_and_govern
-dbt/                          staging views + marts, schema.yml meta, tests
-docker/                       MinIO + Airflow 2.9 stack
-docs/                         governance.md, deploy.md
-tests/                        pytest suite (36 tests, 80% coverage gate)
-.github/workflows/ci.yml      lint, typecheck, tests, dbt build, eval baseline
-```
-
-## Deployment
-
-Switching backends (DuckDB -> Snowflake, MinIO -> AWS S3, Airflow -> MWAA) and
-secrets handling are covered in [`docs/deploy.md`](docs/deploy.md).
-
-## Development
-
-```bash
-make test          # pytest + coverage
-make lint          # ruff check
-make typecheck     # mypy
-make dbt-build     # dbt build (run + tests; the quality gate)
-make eval          # awo eval (offline, deterministic)
-```
-
-CI runs all of the above plus `dbt build` on seeded data and the eval against
-the committed baseline — with no cloud credentials.
+- TODO
+- TODO
+- TODO
