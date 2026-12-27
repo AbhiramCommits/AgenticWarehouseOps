@@ -27,7 +27,7 @@ from pydantic import Field, PrivateAttr
 
 from agentic_warehouse_ops.agent.guardrails import GuardrailViolation
 from agentic_warehouse_ops.agent.models import AgentAnswer, AgentStep, ToolCallRecord
-from agentic_warehouse_ops.agent.tools import ToolContext, build_tools
+from agentic_warehouse_ops.agent.tools import MART_NAMES, ToolContext, build_tools, is_restricted
 from agentic_warehouse_ops.governance.catalog import compute_manifest_hash, load_manifest
 
 MAX_ITERATIONS = 5
@@ -40,16 +40,27 @@ Contract:
   invent numbers, dates, names, or ids that a tool did not return.
 - Restricted (PII) columns are unavailable by design; do not ask for them
   again if a tool reports them as restricted.
+- For "how many" questions, filter with query_mart and read total_rows.
+- order_ts is a timestamp. For one day, filter it with gte that day and lt the next day.
+- If a call fails, read the error and try again with corrected arguments.
+- If a filter finds no rows, query that column alone with group_by to see how its
+  values are written, then try again.
+- Finish only when the results below answer every part of the question, or when the
+  data is restricted or missing.
 - Plan one step at a time and reply ONLY with a JSON object:
   {"action": "tool", "tool": "<name>", "args": {...}, "reason": "..."}
   or {"action": "finish", "reason": "..."}.
 
 Available tools:
-{tools}"""
+{tools}
+
+Mart columns (restricted ones cannot be used at all):
+{columns}"""
 
 SYNTHESIZE_PROMPT = """You answer questions about a retail-ops warehouse.
 Answer concisely and truthfully using ONLY the evidence below; if the evidence
-is insufficient, say so instead of guessing. Never invent numbers or ids.
+is insufficient, say so instead of guessing. In the tool history, total_rows is
+the number of rows that matched, also beyond the rows shown. Never invent numbers or ids.
 
 Question: {question}
 
@@ -128,7 +139,9 @@ def get_llm(provider: str | None = None) -> BaseChatModel:
     if name == "openai" or (not name and os.environ.get("OPENAI_API_KEY")):
         from langchain_openai import ChatOpenAI
 
-        return ChatOpenAI(model=model or "gpt-4o-mini")
+        # AGENT_LLM_EXTRA_BODY: JSON merged into each request, e.g. to turn thinking off.
+        extra = json.loads(os.environ.get("AGENT_LLM_EXTRA_BODY") or "{}")
+        return ChatOpenAI(model=model or "gpt-4o-mini", extra_body=extra or None)
     if name == "anthropic" or (not name and os.environ.get("ANTHROPIC_API_KEY")):
         from langchain_anthropic import ChatAnthropic
 
@@ -149,26 +162,54 @@ def _parse_step(content: str) -> AgentStep:
         return AgentStep(action="finish", reason=f"unparseable plan: {content[:200]!r}")
 
 
+def _shorten(entry: dict[str, Any], rows: int = 10) -> dict[str, Any]:
+    """Keep the first rows of a tool result so that the planning prompt stays small."""
+    result = dict(entry["result"])
+    if "records" in result:
+        result["records"] = result["records"][:rows]
+    return {"tool": entry["tool"], "result": result}
+
+
+def describe_marts(manifest: dict[str, Any]) -> str:
+    """List every mart with its columns; restricted columns are marked."""
+    lines = []
+    for node in manifest.get("nodes", {}).values():
+        if node.get("resource_type") != "model" or node.get("name") not in MART_NAMES:
+            continue
+        columns = [
+            f"{name} (restricted)" if is_restricted(column) else name
+            for name, column in (node.get("columns") or {}).items()
+        ]
+        lines.append(f"- {node['name']}: {', '.join(columns)}")
+    return "\n".join(sorted(lines))
+
+
 def _build_plan_node(
-    llm: BaseChatModel, tools: dict[str, StructuredTool]
+    llm: BaseChatModel, tools: dict[str, StructuredTool], columns: str = ""
 ) -> Callable[[AgentState], AgentState]:
     tools_blob = json.dumps(
         {name: cast(Any, tool.args_schema).model_json_schema() for name, tool in tools.items()},
         default=str,
     )
 
+    system = SYSTEM_PROMPT.replace("{tools}", tools_blob).replace("{columns}", columns)
+
     def plan(state: AgentState) -> AgentState:
+        results_blob = json.dumps(
+            [_shorten(entry) for entry in state.get("tool_results", [])], default=str
+        )[-6000:]
         history_blob = json.dumps(
             [record.model_dump() for record in state.get("history", [])],
             default=str,
         )[-4000:]
         prompt = (
             f"Question: {state['question']}\nTool history: {history_blob}\n"
+            f"Results so far (first rows only): {results_blob}\n"
             "Plan the next step as JSON only."
         )
         response = llm.invoke(
             [
-                SystemMessage(content=SYSTEM_PROMPT.replace("{tools}", tools_blob)),
+                SystemMessage(content=system),
                 HumanMessage(content=prompt),
             ]
         )
@@ -238,6 +279,7 @@ def _build_execute_node(
         tool_results = list(state.get("tool_results", []))
         if isinstance(result, dict):
             record.row_count = int(result.get("row_count", 0))
+            record.total_rows = result.get("total_rows")
             tool_results.append({"tool": step.tool, "result": result})
             if "records" in result:
                 evidence.extend(result["records"])
@@ -299,6 +341,7 @@ def build_graph(
     llm: BaseChatModel,
     tools: dict[str, StructuredTool],
     max_iterations: int = MAX_ITERATIONS,
+    columns: str = "",
 ) -> Any:
     """Compile the agent state graph.
 
@@ -306,12 +349,13 @@ def build_graph(
         llm: Chat model used for planning and synthesis.
         tools: Tool map from :func:`agentic_warehouse_ops.agent.tools.build_tools`.
         max_iterations: Cap on tool executions (default 5).
+        columns: Mart column list for the planning prompt.
 
     Returns:
         A compiled LangGraph graph.
     """
     graph = StateGraph(AgentState)
-    graph.add_node("plan", cast(Any, _build_plan_node(llm, tools)))
+    graph.add_node("plan", cast(Any, _build_plan_node(llm, tools, columns)))
     graph.add_node("select_tool", cast(Any, _build_select_node(tools)))
     graph.add_node("execute_tool", cast(Any, _build_execute_node(tools, max_iterations)))
     graph.add_node("synthesize", cast(Any, _build_synthesize_node(llm)))
@@ -434,7 +478,9 @@ def run_agent(
             0,
             0,
         )
-    graph = build_graph(llm, guarded_tools, max_iterations=max_iterations)
+    graph = build_graph(
+        llm, guarded_tools, max_iterations=max_iterations, columns=describe_marts(manifest)
+    )
     try:
         final: dict[str, Any] = graph.invoke(
             {

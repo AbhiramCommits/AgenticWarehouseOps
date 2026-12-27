@@ -54,7 +54,7 @@ class ToolError(Exception):
     """Raised when a tool argument fails structural validation."""
 
 
-def _is_restricted(column: dict[str, Any]) -> bool:
+def is_restricted(column: dict[str, Any]) -> bool:
     meta = column.get("meta") or {}
     return meta.get("classification") == "restricted" or meta.get("pii") is True
 
@@ -165,7 +165,7 @@ def _validate_identifier(name: str, columns: dict[str, Any], role: str) -> None:
     column = columns.get(name)
     if column is None:
         raise ToolError(f"unknown column '{name}' for {role}")
-    if _is_restricted(column):
+    if is_restricted(column):
         raise ToolError(f"column '{name}' is restricted and cannot be queried")
 
 
@@ -270,7 +270,16 @@ def _query_mart(
         {name: _json_safe(value) for name, value in record.items()}
         for record in frame.head(_MAX_RECORDS).to_dict("records")
     ]
-    return {"records": records, "row_count": int(len(frame)), "sql": sql}
+    total = int(len(frame))
+    if total >= limit:  # the limit may have cut rows off, so count them all
+        inner = sql[: sql.rindex(" LIMIT ")]
+        total = int(engine.execute(f"SELECT count(*) AS n FROM ({inner}) t", params)["n"].iloc[0])
+    return {
+        "records": records,
+        "row_count": int(len(frame)),
+        "total_rows": total,
+        "sql": sql,
+    }
 
 
 def _vector_search_tickets(
@@ -330,7 +339,7 @@ def _lookup_schema(
         columns: list[dict[str, Any]] = []
         for col_name, column in (node.get("columns") or {}).items():
             meta = column.get("meta") or {}
-            restricted = _is_restricted(column)
+            restricted = is_restricted(column)
             entry: dict[str, Any] = {
                 "name": col_name,
                 "description": column.get("description", ""),
@@ -387,6 +396,7 @@ def build_tools(context: ToolContext) -> dict[str, StructuredTool]:
             "Run a typed, parameterised SELECT against one governed mart. "
             "Only the declared columns may be selected; restricted (PII) columns are "
             "rejected. Filters are typed and parameterised — never write SQL yourself. "
+            "total_rows in the result counts every matching row, also beyond the limit. "
             f"Available marts: {', '.join(MART_NAMES)}. Filter ops: {', '.join(FILTER_OPS)}."
         ),
         args_schema=QueryMartInput,
@@ -424,5 +434,6 @@ __all__ = [
     "VectorSearchTicketsInput",
     "build_tools",
     "compile_query",
+    "is_restricted",
     "redact_text",
 ]

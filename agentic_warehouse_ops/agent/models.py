@@ -28,6 +28,7 @@ class ToolCallRecord(BaseModel):
     name: str
     args: dict[str, Any] = Field(default_factory=dict)
     row_count: int = 0
+    total_rows: int | None = None
     duration_ms: int = 0
     error: str | None = None
 
